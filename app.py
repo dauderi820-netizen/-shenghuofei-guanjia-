@@ -252,7 +252,7 @@ if goal_on:
     data["goal_amount"] = int(goal_amount)
     data["goal_months"] = int(goal_months)
 
-tab_chat, tab_summary = st.tabs(["💬 对话记账", "📊 日/周/月总结"])
+tab_chat, tab_summary, tab_plan = st.tabs(["💬 对话记账", "📊 日/周/月总结", "🎯 攒钱方案"])
 
 # ===== Tab 1：对话记账 =====
 with tab_chat:
@@ -271,8 +271,8 @@ with tab_chat:
         amount = c2.number_input("金额（元）", 1, 100000, 20, key="q_amt")
         if c3.button("记一笔", key="q_btn", use_container_width=True):
             name, essential = CATEGORIES[cat_label]
-            today = datetime.date.today().isoformat()
-            data["records"].append({"date": today, "name": name, "essential": essential, "amount": int(amount)})
+            today_str = datetime.date.today().isoformat()
+            data["records"].append({"date": today_str, "name": name, "essential": essential, "amount": int(amount)})
             ls_save(data)
             st.toast(f"✅ 已记入：{name} {int(amount)} 元", icon="💰")
 
@@ -299,33 +299,34 @@ with tab_chat:
             else:
                 reply, items = chat_rule(persona, user_input)
                 if items:
-                    today = datetime.date.today().isoformat()
+                    today_str = datetime.date.today().isoformat()
                     for name, essential, cost in items:
-                        data["records"].append({"date": today, "name": name, "essential": essential, "amount": cost})
+                        data["records"].append({"date": today_str, "name": name, "essential": essential, "amount": cost})
                     ls_save(data)
                     reply += "\n\n📌 *已自动记入账单（可在「日/周/月总结」查看）*"
             st.markdown(reply)
             st.session_state.messages.append({"role": "assistant", "content": reply})
 
+# 计算共享数据（放在记账之后，反映最新账单）
+records = data.get("records", [])
+today = datetime.date.today()
+month_start = today.replace(day=1)
+week_start = today - datetime.timedelta(days=today.weekday())
+
+def in_range(rec, start):
+    d = datetime.date.fromisoformat(rec["date"])
+    return start <= d <= today
+
+today_recs = [r for r in records if r["date"] == today.isoformat()]
+week_recs = [r for r in records if in_range(r, week_start)]
+month_recs = [r for r in records if in_range(r, month_start)]
+
+today_spend = sum(r["amount"] for r in today_recs)
+week_spend = sum(r["amount"] for r in week_recs)
+month_spend = sum(r["amount"] for r in month_recs)
+
 # ===== Tab 2：日/周/月总结 =====
 with tab_summary:
-    records = data.get("records", [])
-    today = datetime.date.today()
-    month_start = today.replace(day=1)
-    week_start = today - datetime.timedelta(days=today.weekday())
-
-    def in_range(rec, start):
-        d = datetime.date.fromisoformat(rec["date"])
-        return start <= d <= today
-
-    today_recs = [r for r in records if r["date"] == today.isoformat()]
-    week_recs = [r for r in records if in_range(r, week_start)]
-    month_recs = [r for r in records if in_range(r, month_start)]
-
-    today_spend = sum(r["amount"] for r in today_recs)
-    week_spend = sum(r["amount"] for r in week_recs)
-    month_spend = sum(r["amount"] for r in month_recs)
-
     if not records:
         st.info("还没有记账记录。去「对话记账」发一句消费记录，或用「快速记账」填一笔～")
     else:
@@ -380,3 +381,45 @@ with tab_summary:
         recent = sorted(records, key=lambda r: r["date"], reverse=True)[:15]
         st.table([["日期", "项目", "分类", "金额"]] +
                  [[r["date"], r["name"], "必要" if r["essential"] else "非必要", f"{r['amount']} 元"] for r in recent])
+
+# ===== Tab 3：攒钱方案 =====
+with tab_plan:
+    goal = data.get("goal_amount")
+    if not goal:
+        st.info("先在左侧「🎯 我的目标」设定攒钱目标，就能生成专属攒钱方案～")
+    else:
+        months = data.get("goal_months", 3)
+        income = data["income"]
+        monthly_save = goal / months
+        monthly_budget = income - monthly_save
+        weekly_budget = monthly_budget * 12 / 52
+        daily_budget = monthly_budget / 30
+        remaining = monthly_budget - month_spend
+
+        st.subheader(f"🎯 目标：{goal} 元 / {months} 个月")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("每月应攒", f"{monthly_save:.0f} 元")
+        c2.metric("每月可花", f"{monthly_budget:.0f} 元")
+        c3.metric("每周限额", f"{weekly_budget:.0f} 元")
+        c4.metric("每天限额", f"{daily_budget:.0f} 元")
+
+        st.divider()
+        if remaining >= 0:
+            st.success(f"✅ 本月已花 {month_spend} 元，还能花 {remaining:.0f} 元，控制住就能达标！")
+        else:
+            st.error(f"⚠️ 本月已花 {month_spend} 元，已超支 {-remaining:.0f} 元，要赶紧收紧了！")
+
+        ne = [(r["name"], r["amount"]) for r in month_recs if not r["essential"]]
+        if ne:
+            latte = max(ne, key=lambda x: x[1])
+            st.subheader("🍩 拿铁因子：优先砍这个")
+            st.write(f"本月最大的非必要支出是「{latte[0]}」共 {latte[1]} 元，把它砍一半，每月就能多攒 {latte[1] // 2} 元。")
+
+        st.subheader("✂️ 分类削减建议")
+        if ne:
+            rows = [["非必要项目", "本月花费", "建议动作", "能多攒"]]
+            for name, amount in sorted(ne, key=lambda x: -x[1]):
+                rows.append([name, f"{amount} 元", "砍一半", f"{amount // 2} 元"])
+            st.table(rows)
+        else:
+            st.caption("本月没有非必要支出，超棒！保持住～")
