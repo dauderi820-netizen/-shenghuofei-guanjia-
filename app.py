@@ -1,20 +1,21 @@
 # -*- coding: utf-8 -*-
 """生活费管家 · Streamlit 应用
 - 免费规则版（无 Key）/ 大模型版（有 DeepSeek Key）
-- 历史记忆：账单记录持久化到 data.json
-- 日/周/月总结：统计支出、攒钱进度
-- 输入方式：自由文本（能听懂"花了37吃鸡公煲"）+ 快速记账表单
+- 历史记忆：账单存浏览器 Cookie（每人独立、刷新不丢、互不影响）
+- 日/周/月总结
 """
 import os
 import re
 import json
 import datetime
+import urllib.parse
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
-DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.json")
+LS_KEY = "shf_data"  # localStorage 键名
 
 # ---------- 密钥 ----------
 def get_key(name: str):
@@ -43,7 +44,7 @@ SYSTEM_PROMPT = """你是「生活费管家」，一个帮大学生管钱攒钱�
 输出：给一份「消费画像 + 拿铁因子 + 攒钱方案」的诊断，全程用你的人格语气说话。"""
 
 
-# ---------- 规则：关键词表（"奶茶6杯"这种）----------
+# ---------- 规则：关键词表 ----------
 RULES = [
     (["视频会员", "会员", "订阅"], "会员订阅", False, "money", 0),
     (["皮肤", "盲盒", "游戏"], "游戏/盲盒", False, "money", 0),
@@ -56,7 +57,6 @@ RULES = [
     (["教材", "文具", "打印", "书", "学习"], "学习用品", True, "money", 0),
 ]
 
-# 分类推断：关键词 -> (类别名, 是否必要)
 CATEGORY_HINTS = [
     (["吃", "饭", "鸡公煲", "火锅", "烧烤", "面", "餐", "食堂", "外卖", "奶茶", "咖啡", "夜宵", "早餐", "午餐", "晚餐", "烧烤"], "饮食", False),
     (["电影", "游戏", "唱", "ktv", "KTV", "玩", "盲盒", "皮肤"], "娱乐", False),
@@ -68,7 +68,6 @@ CATEGORY_HINTS = [
 
 
 def parse_expenses(text: str):
-    """抽取「关键词+数字」消费项：[(显示名, 是否必要, 金额), ...]"""
     flat = []
     for keywords, name, essential, mode, price in RULES:
         for kw in keywords:
@@ -89,7 +88,6 @@ def parse_expenses(text: str):
 
 
 def parse_money(text: str):
-    """识别「花了37」「37元」「37块」「买衣服199」这种金额表达，返回 (类别, 是否必要, 金额) 或 None"""
     amount = None
     m = re.search(r"花了?\s*(\d+)", text)
     if m:
@@ -99,7 +97,6 @@ def parse_money(text: str):
         if m:
             amount = int(m.group(1))
     if amount is None:
-        # 兜底：有类别关键词 + 裸数字（如「买衣服199」）
         has_hint = any(any(k in text for k in kws) for kws, _, _ in CATEGORY_HINTS)
         m2 = re.search(r"(\d+)", text)
         if m2 and has_hint:
@@ -109,7 +106,7 @@ def parse_money(text: str):
     for keywords, name, essential in CATEGORY_HINTS:
         if any(k in text for k in keywords):
             return (name, essential, amount)
-    return None  # 没类别关键词不硬猜，避免把「攒1500」当消费
+    return None
 
 
 def parse_goal(text: str):
@@ -122,25 +119,36 @@ def parse_goal(text: str):
     return None, 3
 
 
-# ---------- 持久化 ----------
-def load_data():
-    if os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, encoding="utf-8") as f:
-                d = json.load(f)
-            d.setdefault("records", [])
-            d.setdefault("income", 2000)
-            d.setdefault("goal_amount", None)
-            d.setdefault("goal_months", 3)
-            return d
-        except Exception:
-            pass
+# ---------- 持久化：浏览器 Cookie（每人独立、跨刷新持久化） ----------
+def default_data():
     return {"records": [], "income": 2000, "goal_amount": None, "goal_months": 3}
 
 
-def save_data(d):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(d, f, ensure_ascii=False, indent=2)
+def ls_save(d):
+    """把数据写进当前访客的浏览器 Cookie"""
+    st.session_state.data = d
+    payload = urllib.parse.quote(json.dumps(d, ensure_ascii=False))
+    components.html(
+        f"<script>document.cookie='{LS_KEY}={payload};path=/;max-age=31536000';</script>",
+        height=0, width=0,
+    )
+
+
+def load_data():
+    """从浏览器 Cookie 读数据（每人独立、跨刷新持久化）"""
+    if "data" in st.session_state:
+        return st.session_state.data
+    raw = st.context.cookies.get(LS_KEY)
+    if raw:
+        try:
+            d = json.loads(urllib.parse.unquote(raw))
+            if isinstance(d, dict) and "records" in d:
+                st.session_state.data = d
+                return d
+        except Exception:
+            pass
+    st.session_state.data = default_data()
+    return st.session_state.data
 
 
 # ---------- 大模型模式 ----------
@@ -167,7 +175,6 @@ PERSONA_CLOSE = {
 
 
 def chat_rule(persona: str, text: str):
-    """返回 (回复文本, 解析出的消费项列表)"""
     items = parse_expenses(text)
     if not items:
         m = parse_money(text)
@@ -227,7 +234,7 @@ with st.sidebar:
         data["income"] = int(income)
         data["goal_amount"] = int(goal_amount) if goal_on else None
         data["goal_months"] = int(goal_months)
-        save_data(data)
+        ls_save(data)
         st.success("已保存")
     st.divider()
     with st.expander("🔧 运行模式"):
@@ -237,7 +244,7 @@ with st.sidebar:
             st.info("免费规则版（未配 API Key，离线可用）")
     if st.button("🗑️ 清空账单记录"):
         data["records"] = []
-        save_data(data)
+        ls_save(data)
         st.rerun()
 
 data["income"] = int(income)
@@ -249,7 +256,6 @@ tab_chat, tab_summary = st.tabs(["💬 对话记账", "📊 日/周/月总结"])
 
 # ===== Tab 1：对话记账 =====
 with tab_chat:
-    # 快速记账表单
     CATEGORIES = {
         "🍜 饮食": ("饮食", False),
         "🎮 娱乐": ("娱乐", False),
@@ -267,7 +273,7 @@ with tab_chat:
             name, essential = CATEGORIES[cat_label]
             today = datetime.date.today().isoformat()
             data["records"].append({"date": today, "name": name, "essential": essential, "amount": int(amount)})
-            save_data(data)
+            ls_save(data)
             st.toast(f"✅ 已记入：{name} {int(amount)} 元", icon="💰")
 
     if "messages" not in st.session_state:
@@ -296,7 +302,7 @@ with tab_chat:
                     today = datetime.date.today().isoformat()
                     for name, essential, cost in items:
                         data["records"].append({"date": today, "name": name, "essential": essential, "amount": cost})
-                    save_data(data)
+                    ls_save(data)
                     reply += "\n\n📌 *已自动记入账单（可在「日/周/月总结」查看）*"
             st.markdown(reply)
             st.session_state.messages.append({"role": "assistant", "content": reply})
