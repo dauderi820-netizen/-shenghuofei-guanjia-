@@ -312,22 +312,22 @@ with tab_summary:
         d = datetime.date.fromisoformat(rec["date"])
         return start <= d <= today
 
-    month_recs = [r for r in records if in_range(r, month_start)]
+    today_recs = [r for r in records if r["date"] == today.isoformat()]
     week_recs = [r for r in records if in_range(r, week_start)]
+    month_recs = [r for r in records if in_range(r, month_start)]
 
-    month_spend = sum(r["amount"] for r in month_recs)
+    today_spend = sum(r["amount"] for r in today_recs)
     week_spend = sum(r["amount"] for r in week_recs)
-    month_ess = sum(r["amount"] for r in month_recs if r["essential"])
-    month_non = sum(r["amount"] for r in month_recs if not r["essential"])
+    month_spend = sum(r["amount"] for r in month_recs)
 
     if not records:
         st.info("还没有记账记录。去「对话记账」发一句消费记录，或用「快速记账」填一笔～")
     else:
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("本月支出", f"{month_spend} 元")
+        c1.metric("今日支出", f"{today_spend} 元")
         c2.metric("本周支出", f"{week_spend} 元")
-        c3.metric("本月结余(已攒)", f"{data['income'] - month_spend} 元")
-        c4.metric("总记录笔数", len(records))
+        c3.metric("本月支出", f"{month_spend} 元")
+        c4.metric("本月结余(已攒)", f"{data['income'] - month_spend} 元")
 
         st.divider()
 
@@ -344,6 +344,19 @@ with tab_summary:
                 st.success("✅ 本月达标，超棒！")
             else:
                 st.warning(f"⚠️ 还差 {monthly_target - saved:.0f} 元才达到本月目标，注意控制哦。")
+
+        st.divider()
+        st.subheader("📅 日总结（最近 7 天每日支出）")
+        from collections import defaultdict
+        daily = defaultdict(int)
+        for r in records:
+            if in_range(r, week_start):
+                daily[r["date"]] += r["amount"]
+        if daily:
+            days = sorted(daily.keys())
+            st.table([["日期", "支出"]] + [[d, f"{daily[d]} 元"] for d in days])
+        else:
+            st.caption("本周还没有记录")
 
         st.divider()
         st.subheader("🧾 本月分类统计")
