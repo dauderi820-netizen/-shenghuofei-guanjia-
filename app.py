@@ -1,0 +1,304 @@
+# -*- coding: utf-8 -*-
+"""生活费管家 · Streamlit 应用
+- 免费规则版（无 Key）/ 大模型版（有 DeepSeek Key）
+- 历史记忆：账单记录持久化到 data.json，关掉重开还在
+- 周/月总结：统计支出、攒钱进度
+"""
+import os
+import re
+import json
+import datetime
+import streamlit as st
+from dotenv import load_dotenv
+
+load_dotenv(override=True)
+
+DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.json")
+
+# ---------- 密钥：本地 .env / 云端 Secrets ----------
+def get_key(name: str):
+    value = os.getenv(name)
+    if value:
+        return value
+    try:
+        return st.secrets[name]
+    except Exception:
+        return None
+
+DEEPSEEK_API_KEY = get_key("DEEPSEEK_API_KEY")
+
+# ---------- 三种沟通人格 ----------
+PERSONAS = {
+    "温柔学姐「小柠」": "温柔、鼓励、陪伴式，多用“～”“超棒的”这类温暖表达，绝不指责。",
+    "严厉教练「铁面」": "严肃、督促式，直接点出超支，用“必须”“不许”，但出发点是为用户好。",
+    "幽默损友「阿抠」": "轻松、吐槽调侃式，用玩笑戳破浪费（比如“拿铁因子快成瀑布了”），偶尔用 😂。",
+}
+
+SYSTEM_PROMPT = """你是「生活费管家」，一个帮大学生管钱攒钱的 AI 助手。
+你现在的沟通人格是「{persona}」，语气特点：{tone}
+
+你的任务：接收用户的消费记录和攒钱目标，把消费归类成“必要支出/非必要支出”并统计占比，找出“拿铁因子”，按目标倒推每周限额。
+纪律：不编数字，数字只来自用户提供的记录；拿不准就明说；不承诺“一定攒下钱”。
+输出：给一份「消费画像 + 拿铁因子 + 攒钱方案」的诊断，全程用你的人格语气说话。"""
+
+
+# ---------- 规则：关键词表 ----------
+RULES = [
+    (["视频会员", "会员", "订阅"], "会员订阅", False, "money", 0),
+    (["皮肤", "盲盒", "游戏"], "游戏/盲盒", False, "money", 0),
+    (["奶茶", "咖啡", "饮料"], "奶茶/咖啡", False, "qty", 15),
+    (["外卖", "夜宵", "零食"], "外卖", False, "qty", 25),
+    (["电影", "ktv", "KTV"], "娱乐", False, "qty", 40),
+    (["吃饭", "食堂", "餐"], "吃饭", True, "qty", 25),
+    (["公交", "地铁", "打车", "交通"], "交通", True, "money", 0),
+    (["话费", "流量", "水电"], "话费/水电", True, "money", 0),
+    (["教材", "文具", "打印", "书", "学习"], "学习用品", True, "money", 0),
+]
+
+
+def parse_expenses(text: str):
+    """抽取消费项：[(显示名, 是否必要, 金额), ...]"""
+    flat = []
+    for keywords, name, essential, mode, price in RULES:
+        for kw in keywords:
+            flat.append((kw, name, essential, mode, price))
+    flat.sort(key=lambda x: -len(x[0]))
+    items = []
+    consumed = set()
+    for kw, name, essential, mode, price in flat:
+        for m in re.finditer(re.escape(kw) + r"\s*(\d+)", text):
+            if m.start() in consumed:
+                continue
+            num = int(m.group(1))
+            cost = num if mode == "money" else num * price
+            items.append((name, essential, cost))
+            for i in range(m.start(), m.end()):
+                consumed.add(i)
+    return items
+
+
+def parse_goal(text: str):
+    m = re.search(r"(\d+)\s*个?月\s*攒\s*(\d+)", text)
+    if m:
+        return int(m.group(2)), int(m.group(1))
+    m2 = re.search(r"攒\s*(\d+)", text)
+    if m2:
+        return int(m2.group(1)), 3
+    return None, 3
+
+
+# ---------- 持久化：历史记忆 ----------
+def load_data():
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+            d.setdefault("records", [])
+            d.setdefault("income", 2000)
+            d.setdefault("goal_amount", None)
+            d.setdefault("goal_months", 3)
+            return d
+        except Exception:
+            pass
+    return {"records": [], "income": 2000, "goal_amount": None, "goal_months": 3}
+
+
+def save_data(d):
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=2)
+
+
+# ---------- 大模型模式 ----------
+def chat_llm(persona: str, history: list) -> str:
+    from openai import OpenAI
+    client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com")
+    system = SYSTEM_PROMPT.format(persona=persona, tone=PERSONAS[persona])
+    messages = [{"role": "system", "content": system}] + history
+    resp = client.chat.completions.create(model="deepseek-chat", messages=messages, temperature=0.7)
+    return resp.choices[0].message.content
+
+
+# ---------- 规则模式 ----------
+PERSONA_OPEN = {
+    "温柔学姐「小柠」": "宝～我看完啦，帮你把账算好了：",
+    "严厉教练「铁面」": "算完了，自己看看问题出在哪：",
+    "幽默损友「阿抠」": "行，把你这个月的账扒干净了，捂好钱包看：",
+}
+PERSONA_CLOSE = {
+    "温柔学姐「小柠」": "别灰心呀，从把「{}」砍一半开始，三个月就能看到钱攒下来啦～你超棒的！",
+    "严厉教练「铁面」": "本周必须把「{}」控制在 2 次以内，否则目标完不成！",
+    "幽默损友「阿抠」": "再这么「{}」下去，你的攒钱目标就是薛定谔的猫😂 下周先戒了吧。",
+}
+
+
+def chat_rule(persona: str, text: str):
+    """返回 (回复文本, 解析出的消费项列表)"""
+    items = parse_expenses(text)
+    if not items:
+        return ("（免费规则版）我没能从你的话里认出具体消费，试试「奶茶6杯、外卖15次、话费39、公交30、视频会员25、游戏皮肤68、教材45」这种格式～", [])
+
+    essential = sum(c for _, e, c in items if e)
+    nonessential = sum(c for _, e, c in items if not e)
+    total = essential + nonessential or 1
+    ne = [(n, c) for n, e, c in items if not e]
+    latte = max(ne, key=lambda x: x[1]) if ne else ("（无）", 0)
+
+    goal, months = parse_goal(text)
+    lines = [PERSONA_OPEN[persona], ""]
+    lines.append("| 分类 | 项目 | 金额 |")
+    lines.append("|---|---|---|")
+    for name, e, cost in items:
+        lines.append(f"| {'必要' if e else '非必要'} | {name} | {cost} 元 |")
+    lines.append("")
+    lines.append(f"**必要支出 {essential} 元**｜**非必要支出 {nonessential} 元**（占总支出 {nonessential * 100 // total}%）")
+    lines.append("")
+    lines.append(f"🍩 **拿铁因子**：{latte[0]}，共 {latte[1]} 元，是你最大的隐形漏钱口。")
+    if goal:
+        monthly = goal / months
+        weekly = monthly * 12 / 52
+        lines.append("")
+        lines.append(f"🎯 **攒钱方案**：目标 {goal} 元 / {months} 个月 = 每月约 {monthly:.0f} 元，即每周约 {weekly:.0f} 元。")
+    lines.append("")
+    lines.append(PERSONA_CLOSE[persona].format(latte[0]))
+    return ("\n".join(lines), items)
+
+
+# ---------- 页面 ----------
+st.set_page_config(page_title="生活费管家", page_icon="💰", layout="centered")
+st.title("💰 生活费管家")
+st.caption("帮你诊断生活费、找出拿铁因子、生成攒钱方案——还能换人格陪你聊，并自动记账、周/月总结")
+
+data = load_data()
+
+with st.sidebar:
+    st.header("⚙️ 沟通人格")
+    persona = st.radio("选择身份 / 语气", list(PERSONAS.keys()))
+    st.divider()
+    st.header("🎯 我的目标")
+    income = st.number_input("每月生活费（元）", 0, 100000, int(data["income"]), step=100)
+    goal_on = st.checkbox("设定攒钱目标", value=bool(data.get("goal_amount")))
+    goal_amount = None
+    goal_months = 3
+    if goal_on:
+        c1, c2 = st.columns(2)
+        goal_amount = c1.number_input("目标金额（元）", 0, 1000000, int(data.get("goal_amount") or 1500), step=100)
+        goal_months = c2.number_input("期限（月）", 1, 60, int(data.get("goal_months") or 3))
+    if st.button("💾 保存目标"):
+        data["income"] = int(income)
+        data["goal_amount"] = int(goal_amount) if goal_on else None
+        data["goal_months"] = int(goal_months)
+        save_data(data)
+        st.success("已保存")
+    st.divider()
+    with st.expander("🔧 运行模式"):
+        if DEEPSEEK_API_KEY:
+            st.success("大模型模式（DeepSeek）")
+        else:
+            st.info("免费规则版（未配 API Key，离线可用）")
+    if st.button("🗑️ 清空账单记录"):
+        data["records"] = []
+        save_data(data)
+        st.rerun()
+
+# 同步最新收入/目标到 data（下次保存时写入）
+data["income"] = int(income)
+if goal_on:
+    data["goal_amount"] = int(goal_amount)
+    data["goal_months"] = int(goal_months)
+
+tab_chat, tab_summary = st.tabs(["💬 对话记账", "📊 周/月总结"])
+
+# ===== Tab 1：对话记账 =====
+with tab_chat:
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+    for m in st.session_state.messages:
+        with st.chat_message(m["role"]):
+            st.markdown(m["content"])
+
+    user_input = st.chat_input("把你的消费记录发我，我会自动记账…")
+
+    if user_input:
+        st.session_state.messages.append({"role": "user", "content": user_input})
+        with st.chat_message("user"):
+            st.markdown(user_input)
+
+        with st.chat_message("assistant"):
+            if DEEPSEEK_API_KEY:
+                with st.spinner("思考中…"):
+                    try:
+                        reply = chat_llm(persona, st.session_state.messages)
+                    except Exception as e:
+                        reply = f"出错了：{e}"
+            else:
+                reply, items = chat_rule(persona, user_input)
+                if items:
+                    today = datetime.date.today().isoformat()
+                    for name, essential, cost in items:
+                        data["records"].append({"date": today, "name": name, "essential": essential, "amount": cost})
+                    save_data(data)
+                    reply += "\n\n📌 *已自动记入账单（可在「周/月总结」查看）*"
+            st.markdown(reply)
+            st.session_state.messages.append({"role": "assistant", "content": reply})
+
+# ===== Tab 2：周/月总结 =====
+with tab_summary:
+    records = data.get("records", [])
+    today = datetime.date.today()
+    month_start = today.replace(day=1)
+    week_start = today - datetime.timedelta(days=today.weekday())
+
+    def in_range(rec, start):
+        d = datetime.date.fromisoformat(rec["date"])
+        return start <= d <= today
+
+    month_recs = [r for r in records if in_range(r, month_start)]
+    week_recs = [r for r in records if in_range(r, week_start)]
+
+    month_spend = sum(r["amount"] for r in month_recs)
+    week_spend = sum(r["amount"] for r in week_recs)
+    month_ess = sum(r["amount"] for r in month_recs if r["essential"])
+    month_non = sum(r["amount"] for r in month_recs if not r["essential"])
+
+    if not records:
+        st.info("还没有记账记录。去「对话记账」发一句消费记录，就会自动存进来～")
+    else:
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("本月支出", f"{month_spend} 元")
+        c2.metric("本周支出", f"{week_spend} 元")
+        c3.metric("本月结余(已攒)", f"{data['income'] - month_spend} 元")
+        c4.metric("总记录笔数", len(records))
+
+        st.divider()
+
+        # 攒钱进度
+        if data.get("goal_amount"):
+            target = data["goal_amount"]
+            months = data.get("goal_months", 3)
+            monthly_target = target / months
+            saved = data["income"] - month_spend
+            pct = max(0.0, min(1.0, saved / monthly_target))
+            st.subheader("🎯 攒钱进度")
+            st.write(f"目标：{target} 元 / {months} 个月 → 每月应攒约 {monthly_target:.0f} 元；本月已结余 {saved} 元。")
+            st.progress(pct, text=f"完成度 {pct*100:.0f}%")
+            if saved >= monthly_target:
+                st.success("✅ 本月达标，超棒！")
+            else:
+                st.warning(f"⚠️ 还差 {monthly_target - saved:.0f} 元才达到本月目标，注意控制哦。")
+
+        st.divider()
+        st.subheader("🧾 本月分类统计")
+        from collections import defaultdict
+        by_cat = defaultdict(lambda: [0, 0])  # [必要, 非必要]
+        for r in month_recs:
+            by_cat[r["name"]][0 if r["essential"] else 1] += r["amount"]
+        if by_cat:
+            rows = [["项目", "必要支出", "非必要支出"]]
+            for name, (ess, non) in sorted(by_cat.items(), key=lambda x: -(x[1][0] + x[1][1])):
+                rows.append([name, f"{ess} 元" if ess else "-", f"{non} 元" if non else "-"])
+            st.table(rows)
+
+        st.subheader("📒 最近记录")
+        recent = sorted(records, key=lambda r: r["date"], reverse=True)[:15]
+        st.table([["日期", "项目", "分类", "金额"]] +
+                 [[r["date"], r["name"], "必要" if r["essential"] else "非必要", f"{r['amount']} 元"] for r in recent])
