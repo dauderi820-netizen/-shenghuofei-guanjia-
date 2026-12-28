@@ -2,7 +2,7 @@
 """生活费管家 · Streamlit 应用
 - 免费规则版（无 Key）/ 大模型版（有 DeepSeek Key）
 - 历史记忆：账单记录持久化到 data.json
-- 周/月总结：统计支出、攒钱进度
+- 日/周/月总结：统计支出、攒钱进度
 - 输入方式：自由文本（能听懂"花了37吃鸡公煲"）+ 快速记账表单
 """
 import os
@@ -206,7 +206,7 @@ def chat_rule(persona: str, text: str):
 # ---------- 页面 ----------
 st.set_page_config(page_title="生活费管家", page_icon="💰", layout="centered")
 st.title("💰 生活费管家")
-st.caption("帮你诊断生活费、找出拿铁因子、生成攒钱方案——还能换人格陪你聊，并自动记账、周/月总结")
+st.caption("帮你诊断生活费、找出拿铁因子、生成攒钱方案——还能换人格陪你聊，并自动记账、日/周/月总结")
 
 data = load_data()
 
@@ -245,7 +245,7 @@ if goal_on:
     data["goal_amount"] = int(goal_amount)
     data["goal_months"] = int(goal_months)
 
-tab_chat, tab_summary = st.tabs(["💬 对话记账", "📊 周/月总结"])
+tab_chat, tab_summary = st.tabs(["💬 对话记账", "📊 日/周/月总结"])
 
 # ===== Tab 1：对话记账 =====
 with tab_chat:
@@ -297,11 +297,11 @@ with tab_chat:
                     for name, essential, cost in items:
                         data["records"].append({"date": today, "name": name, "essential": essential, "amount": cost})
                     save_data(data)
-                    reply += "\n\n📌 *已自动记入账单（可在「周/月总结」查看）*"
+                    reply += "\n\n📌 *已自动记入账单（可在「日/周/月总结」查看）*"
             st.markdown(reply)
             st.session_state.messages.append({"role": "assistant", "content": reply})
 
-# ===== Tab 2：周/月总结 =====
+# ===== Tab 2：日/周/月总结 =====
 with tab_summary:
     records = data.get("records", [])
     today = datetime.date.today()
