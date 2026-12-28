@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """生活费管家 · Streamlit 应用
 - 免费规则版（无 Key）/ 大模型版（有 DeepSeek Key）
-- 历史记忆：账单记录持久化到 data.json，关掉重开还在
+- 历史记忆：账单记录持久化到 data.json
 - 周/月总结：统计支出、攒钱进度
+- 输入方式：自由文本（能听懂"花了37吃鸡公煲"）+ 快速记账表单
 """
 import os
 import re
@@ -15,7 +16,7 @@ load_dotenv(override=True)
 
 DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.json")
 
-# ---------- 密钥：本地 .env / 云端 Secrets ----------
+# ---------- 密钥 ----------
 def get_key(name: str):
     value = os.getenv(name)
     if value:
@@ -42,7 +43,7 @@ SYSTEM_PROMPT = """你是「生活费管家」，一个帮大学生管钱攒钱�
 输出：给一份「消费画像 + 拿铁因子 + 攒钱方案」的诊断，全程用你的人格语气说话。"""
 
 
-# ---------- 规则：关键词表 ----------
+# ---------- 规则：关键词表（"奶茶6杯"这种）----------
 RULES = [
     (["视频会员", "会员", "订阅"], "会员订阅", False, "money", 0),
     (["皮肤", "盲盒", "游戏"], "游戏/盲盒", False, "money", 0),
@@ -55,9 +56,19 @@ RULES = [
     (["教材", "文具", "打印", "书", "学习"], "学习用品", True, "money", 0),
 ]
 
+# 分类推断：关键词 -> (类别名, 是否必要)
+CATEGORY_HINTS = [
+    (["吃", "饭", "鸡公煲", "火锅", "烧烤", "面", "餐", "食堂", "外卖", "奶茶", "咖啡", "夜宵", "早餐", "午餐", "晚餐", "烧烤"], "饮食", False),
+    (["电影", "游戏", "唱", "ktv", "KTV", "玩", "盲盒", "皮肤"], "娱乐", False),
+    (["买", "衣", "鞋", "化妆", "购物", "包"], "购物", False),
+    (["打车", "公交", "地铁", "出租", "交通", "油"], "交通", True),
+    (["书", "教材", "文具", "打印", "学习", "资料", "报名"], "学习", True),
+    (["话费", "水费", "电费", "水电", "流量", "房租"], "水电话费", True),
+]
+
 
 def parse_expenses(text: str):
-    """抽取消费项：[(显示名, 是否必要, 金额), ...]"""
+    """抽取「关键词+数字」消费项：[(显示名, 是否必要, 金额), ...]"""
     flat = []
     for keywords, name, essential, mode, price in RULES:
         for kw in keywords:
@@ -77,6 +88,30 @@ def parse_expenses(text: str):
     return items
 
 
+def parse_money(text: str):
+    """识别「花了37」「37元」「37块」「买衣服199」这种金额表达，返回 (类别, 是否必要, 金额) 或 None"""
+    amount = None
+    m = re.search(r"花了?\s*(\d+)", text)
+    if m:
+        amount = int(m.group(1))
+    else:
+        m = re.search(r"(\d+)\s*[元块]", text)
+        if m:
+            amount = int(m.group(1))
+    if amount is None:
+        # 兜底：有类别关键词 + 裸数字（如「买衣服199」）
+        has_hint = any(any(k in text for k in kws) for kws, _, _ in CATEGORY_HINTS)
+        m2 = re.search(r"(\d+)", text)
+        if m2 and has_hint:
+            amount = int(m2.group(1))
+    if amount is None:
+        return None
+    for keywords, name, essential in CATEGORY_HINTS:
+        if any(k in text for k in keywords):
+            return (name, essential, amount)
+    return None  # 没类别关键词不硬猜，避免把「攒1500」当消费
+
+
 def parse_goal(text: str):
     m = re.search(r"(\d+)\s*个?月\s*攒\s*(\d+)", text)
     if m:
@@ -87,7 +122,7 @@ def parse_goal(text: str):
     return None, 3
 
 
-# ---------- 持久化：历史记忆 ----------
+# ---------- 持久化 ----------
 def load_data():
     if os.path.exists(DATA_FILE):
         try:
@@ -135,7 +170,12 @@ def chat_rule(persona: str, text: str):
     """返回 (回复文本, 解析出的消费项列表)"""
     items = parse_expenses(text)
     if not items:
-        return ("（免费规则版）我没能从你的话里认出具体消费，试试「奶茶6杯、外卖15次、话费39、公交30、视频会员25、游戏皮肤68、教材45」这种格式～", [])
+        m = parse_money(text)
+        if m:
+            items = [m]
+    if not items:
+        return ("（免费规则版）我没听懂这笔消费～你可以直接说「花了37吃鸡公煲」这种话，"
+                "或者用上面的「快速记账」直接选分类填金额。", [])
 
     essential = sum(c for _, e, c in items if e)
     nonessential = sum(c for _, e, c in items if not e)
@@ -200,7 +240,6 @@ with st.sidebar:
         save_data(data)
         st.rerun()
 
-# 同步最新收入/目标到 data（下次保存时写入）
 data["income"] = int(income)
 if goal_on:
     data["goal_amount"] = int(goal_amount)
@@ -210,13 +249,34 @@ tab_chat, tab_summary = st.tabs(["💬 对话记账", "📊 周/月总结"])
 
 # ===== Tab 1：对话记账 =====
 with tab_chat:
+    # 快速记账表单
+    CATEGORIES = {
+        "🍜 饮食": ("饮食", False),
+        "🎮 娱乐": ("娱乐", False),
+        "🛍️ 购物": ("购物", False),
+        "🚌 交通": ("交通", True),
+        "📚 学习": ("学习", True),
+        "💧 水电话费": ("水电话费", True),
+        "📦 其他": ("其他", False),
+    }
+    with st.expander("✍️ 快速记账（选分类、填金额，一键记）", expanded=True):
+        c1, c2, c3 = st.columns([2, 2, 1.3])
+        cat_label = c1.selectbox("分类", list(CATEGORIES.keys()), key="q_cat")
+        amount = c2.number_input("金额（元）", 1, 100000, 20, key="q_amt")
+        if c3.button("记一笔", key="q_btn", use_container_width=True):
+            name, essential = CATEGORIES[cat_label]
+            today = datetime.date.today().isoformat()
+            data["records"].append({"date": today, "name": name, "essential": essential, "amount": int(amount)})
+            save_data(data)
+            st.toast(f"✅ 已记入：{name} {int(amount)} 元", icon="💰")
+
     if "messages" not in st.session_state:
         st.session_state.messages = []
     for m in st.session_state.messages:
         with st.chat_message(m["role"]):
             st.markdown(m["content"])
 
-    user_input = st.chat_input("把你的消费记录发我，我会自动记账…")
+    user_input = st.chat_input("直接说也行，比如：今天花了37吃鸡公煲…")
 
     if user_input:
         st.session_state.messages.append({"role": "user", "content": user_input})
@@ -261,7 +321,7 @@ with tab_summary:
     month_non = sum(r["amount"] for r in month_recs if not r["essential"])
 
     if not records:
-        st.info("还没有记账记录。去「对话记账」发一句消费记录，就会自动存进来～")
+        st.info("还没有记账记录。去「对话记账」发一句消费记录，或用「快速记账」填一笔～")
     else:
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("本月支出", f"{month_spend} 元")
@@ -271,7 +331,6 @@ with tab_summary:
 
         st.divider()
 
-        # 攒钱进度
         if data.get("goal_amount"):
             target = data["goal_amount"]
             months = data.get("goal_months", 3)
@@ -289,7 +348,7 @@ with tab_summary:
         st.divider()
         st.subheader("🧾 本月分类统计")
         from collections import defaultdict
-        by_cat = defaultdict(lambda: [0, 0])  # [必要, 非必要]
+        by_cat = defaultdict(lambda: [0, 0])
         for r in month_recs:
             by_cat[r["name"]][0 if r["essential"] else 1] += r["amount"]
         if by_cat:
